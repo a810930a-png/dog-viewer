@@ -1,0 +1,335 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<script src="https://accounts.google.com/gsi/client" async defer onload="window.gdAuto&&gdAuto()"></script>
+<title>狗狗超音波 DICOM 檢視器</title>
+<style>
+:root{--bg:#13161b;--pn:#1b2028;--ln:#2c333d;--tx:#e8ecf1;--mu:#8e98a6;--ac:#7fd1c7;color-scheme:dark}
+*{box-sizing:border-box}
+body{margin:0;height:100vh;display:flex;flex-direction:column;background:var(--bg);color:var(--tx);font:14px/1.5 "Noto Sans TC","PingFang TC","Microsoft JhengHei",system-ui,sans-serif}
+header{display:flex;align-items:center;gap:12px;padding:10px 16px;border-bottom:1px solid var(--ln)}
+header h1{font-size:16px;margin:0;font-weight:600;flex:1}
+button,select{background:var(--pn);color:var(--tx);border:1px solid var(--ln);border-radius:6px;padding:5px 12px;font:inherit;cursor:pointer}
+button:hover{border-color:var(--ac)}button.on{border-color:var(--ac);color:var(--ac)}
+button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid var(--ac);outline-offset:2px}
+main{flex:1;display:flex;min-height:0}
+aside{width:250px;border-right:1px solid var(--ln);overflow:auto;padding:8px}
+.clip{display:flex;gap:10px;padding:6px;border-radius:8px;cursor:pointer;border:1px solid transparent;align-items:center}
+.clip.sel{border-color:var(--ac);background:var(--pn)}
+.clip canvas{width:72px;height:54px;background:#000;border-radius:4px;flex:none}
+.clip b{display:block;font-weight:600}.clip small{color:var(--mu)}
+section{flex:1;display:flex;flex-direction:column;min-width:0;padding:12px;gap:10px}
+.stage{flex:1;min-height:0;display:flex;align-items:center;justify-content:center;background:#000;border-radius:10px;position:relative}
+#cv{max-width:100%;max-height:100%;object-fit:contain}
+#drop{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;color:var(--mu);text-align:center;padding:20px}
+.drag .stage{outline:2px dashed var(--ac)}
+.bar{display:flex;flex-wrap:wrap;gap:10px;align-items:center}
+.bar label{display:flex;align-items:center;gap:6px;color:var(--mu)}
+#sl{flex:1;min-width:160px;accent-color:var(--ac)}
+#info{color:var(--mu);font-size:13px}
+#toast{color:#f0a36b;min-height:20px;font-size:13px}
+@media(max-width:700px){main{flex-direction:column}aside{width:auto;max-height:150px;border-right:0;border-bottom:1px solid var(--ln)}}
+</style>
+</head>
+<body>
+<header>
+  <h1>狗狗超音波 DICOM 檢視器</h1>
+  <span id="fn" style="color:var(--mu)"></span>
+  <button id="gd">連接 Google Drive</button>
+  <button id="fd">選擇資料夾</button>
+  <button id="rf" hidden>重新載入資料夾</button>
+  <button id="add">選擇檔案</button>
+  <input id="file" type="file" multiple hidden>
+</header>
+<main>
+  <aside id="list"></aside>
+  <section>
+    <div class="stage">
+      <canvas id="cv" width="1152" height="864"></canvas>
+      <div id="drop"><div style="font-size:16px;color:var(--tx)">按右上角「連接 Google Drive」載入雲端資料夾（電腦版也可選本機資料夾或拖入檔案）</div><div>影像只在你的瀏覽器內處理，不會上傳</div></div>
+    </div>
+    <div class="bar">
+      <button id="pp" aria-label="播放或暫停">播放</button>
+      <input id="sl" type="range" min="0" max="0" value="0" aria-label="影格">
+      <span id="pos">0 / 0</span>
+      <select id="spd" aria-label="速度"><option value=".25">0.25×</option><option value=".5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option></select>
+    </div>
+    <div class="bar">
+      <label>亮度 <input id="br" type="range" min="50" max="200" value="100"></label>
+      <label>對比 <input id="ct" type="range" min="50" max="200" value="100"></label>
+      <label><input id="mask" type="checkbox" checked>遮蔽頂部姓名列</label>
+      <button id="ms">測距</button>
+      <button id="mc">清除測距</button>
+      <button id="png">儲存目前畫面</button>
+      <button id="dl" hidden>下載原始 .dcm</button>
+    </div>
+    <div id="info">空白鍵：播放／暫停；← →：逐格</div>
+    <div id="toast"></div>
+  </section>
+</main>
+<script>
+const $=s=>document.querySelector(s),cv=$('#cv'),ctx=cv.getContext('2d');
+const clips=[];let cur=null,fi=0,playing=false,measuring=false,cache=new Map(),uid=0;
+const LONG=new Set(['OB','OW','OF','SQ','UT','UN','UC','UR','OD','OL']);
+const WANT={'00280010':'rows','00280011':'cols','00280008':'n','00280030':'sp','00181063':'ft','00180040':'cr','00200013':'inst','00080020':'date','00080030':'time'};
+const toast=m=>$('#toast').textContent=m||'';
+
+function parse(buf){
+  const dv=new DataView(buf),u8=new Uint8Array(buf),info={},frags=[];
+  const dec=new TextDecoder(),txt=(a,b)=>dec.decode(u8.subarray(a,b)).replace(/[\0 ]+$/,'').trim();
+  let p=dec.decode(u8.subarray(128,132))==='DICM'?132:0;
+  while(p+8<=u8.length){
+    const g=dv.getUint16(p,true),e=dv.getUint16(p+2,true);
+    if(g===0xFFFE){p+=8;continue}
+    const key=g.toString(16).padStart(4,'0')+e.toString(16).padStart(4,'0');
+    const vr=String.fromCharCode(u8[p+4],u8[p+5]);
+    let len,hdr;
+    if(LONG.has(vr)){len=dv.getUint32(p+8,true);hdr=12}else{len=dv.getUint16(p+6,true);hdr=8}
+    if(key==='7fe00010'){
+      if(len!==0xFFFFFFFF)throw new Error('這是未壓縮的 DICOM，此檢視器目前只支援 JPEG 壓縮的影片');
+      p+=hdr;let first=true;
+      while(p+8<=u8.length){
+        const tg=dv.getUint16(p,true),te=dv.getUint16(p+2,true),l=dv.getUint32(p+4,true);p+=8;
+        if(tg===0xFFFE&&te===0xE0DD)break;
+        if(first){first=false;p+=l;continue}
+        frags.push(u8.subarray(p,p+l));p+=l;
+      }
+      break;
+    }
+    if(len===0xFFFFFFFF||vr==='SQ'){p+=hdr;continue}
+    const k=WANT[key];
+    if(k&&!(k in info))info[k]=vr==='US'?dv.getUint16(p+hdr,true):txt(p+hdr,p+hdr+len);
+    p+=hdr+len;
+  }
+  if(!frags.length)throw new Error('找不到影像資料');
+  const n=+info.n||frags.length;let groups;
+  if(frags.length===n)groups=frags.map(f=>[f]);
+  else{groups=[];for(const f of frags){if((f[0]===0xFF&&f[1]===0xD8)||!groups.length)groups.push([f]);else groups[groups.length-1].push(f)}}
+  info.frames=groups.map(g=>new Blob(g,{type:'image/jpeg'}));
+  info.sp=parseFloat(String(info.sp||'').split('\\')[0])||0;
+  info.fps=info.ft?1000/parseFloat(info.ft):(+info.cr||30);
+  info.meas=[];info.pend=null;info.id=++uid;
+  return info;
+}
+
+async function bmp(c,i){
+  const k=c.id+':'+i;
+  if(cache.has(k)){const b=cache.get(k);cache.delete(k);cache.set(k,b);return b}
+  const b=await createImageBitmap(c.frames[i]);cache.set(k,b);
+  if(cache.size>48){const o=cache.keys().next().value;cache.get(o).close();cache.delete(o)}
+  return b;
+}
+
+async function show(i){
+  fi=i;const b=await bmp(cur,i);if(i!==fi)return;
+  cv.width=b.width;cv.height=b.height;ctx.drawImage(b,0,0);
+  if($('#mask').checked){ctx.fillStyle='#000';ctx.fillRect(0,0,cv.width,Math.round(cv.height*.075))}
+  drawMeas();$('#sl').value=i;$('#pos').textContent=`${i+1} / ${cur.frames.length}`;
+}
+
+function drawMeas(){
+  ctx.lineWidth=2;ctx.strokeStyle=ctx.fillStyle='#ffd166';ctx.font='22px system-ui';
+  for(const m of cur.meas){
+    ctx.beginPath();ctx.moveTo(m[0],m[1]);ctx.lineTo(m[2],m[3]);ctx.stroke();
+    const d=Math.hypot(m[2]-m[0],m[3]-m[1])*cur.sp;
+    ctx.fillText(cur.sp?d.toFixed(1)+' mm':Math.round(d)+' px',(m[0]+m[2])/2+8,(m[1]+m[3])/2-8);
+  }
+  if(cur.pend){ctx.beginPath();ctx.arc(cur.pend[0],cur.pend[1],4,0,7);ctx.fill()}
+}
+
+function play(){playing=true;$('#pp').textContent='暫停';loop()}
+function pause(){playing=false;$('#pp').textContent='播放'}
+async function loop(){
+  if(!playing)return;const t=performance.now();
+  await show((fi+1)%cur.frames.length);
+  setTimeout(loop,Math.max(0,1000/(cur.fps*+$('#spd').value)-(performance.now()-t)));
+}
+
+async function select(c){
+  pause();cur=c;$('#drop').style.display='none';$('#dl').hidden=!c.rid;$('#sl').max=c.frames.length-1;
+  document.querySelectorAll('.clip').forEach(e=>e.classList.toggle('sel',+e.dataset.id===c.id));
+  $('#info').textContent=`${c.cols}×${c.rows} 像素 · ${c.frames.length} 格 · 約 ${(c.frames.length/c.fps).toFixed(1)} 秒`+(c.sp?` · 每像素 ${c.sp} mm`:'');
+  await show(0);play();
+}
+
+async function thumb(c,cvs){
+  const b=await bmp(c,Math.floor(c.frames.length/2));
+  cvs.getContext('2d').drawImage(b,0,0,cvs.width,cvs.height);
+}
+
+function renderList(){
+  const L=$('#list');L.innerHTML='';
+  for(const c of clips){
+    const d=document.createElement('div');d.className='clip';d.dataset.id=c.id;d.tabIndex=0;
+    d.innerHTML=`<canvas width="144" height="108"></canvas><div><b>${c.name}</b><small>${c.frames.length} 格 · ${(c.size/1048576).toFixed(1)} MB</small></div>`;
+    d.onclick=()=>select(c);d.onkeydown=e=>{if(e.key==='Enter')select(c)};
+    L.append(d);thumb(c,d.querySelector('canvas'));
+  }
+  if(cur)document.querySelectorAll('.clip').forEach(e=>e.classList.toggle('sel',+e.dataset.id===cur.id));
+}
+
+async function addFiles(fs){
+  toast('');
+  for(const f of fs){
+    try{const c=parse(await f.arrayBuffer());c.name=f.name;c.size=f.size;clips.push(c)}
+    catch(err){toast(f.name+'：'+err.message)}
+  }
+  clips.sort((a,b)=>(+a.inst||0)-(+b.inst||0)||a.name.localeCompare(b.name,undefined,{numeric:true}));
+  renderList();if(!cur&&clips.length)select(clips[0]);
+}
+
+$('#add').onclick=()=>$('#file').click();
+$('#file').onchange=e=>addFiles([...e.target.files]);
+addEventListener('dragover',e=>{e.preventDefault();document.body.classList.add('drag')});
+addEventListener('dragleave',e=>{if(!e.relatedTarget)document.body.classList.remove('drag')});
+addEventListener('drop',e=>{e.preventDefault();document.body.classList.remove('drag');addFiles([...e.dataTransfer.files])});
+$('#pp').onclick=()=>{if(!cur)return;playing?pause():play()};
+$('#sl').oninput=e=>{if(cur){pause();show(+e.target.value)}};
+$('#mask').onchange=()=>cur&&show(fi);
+const filt=()=>cv.style.filter=`brightness(${$('#br').value}%) contrast(${$('#ct').value}%)`;
+$('#br').oninput=$('#ct').oninput=filt;
+$('#ms').onclick=()=>{measuring=!measuring;$('#ms').classList.toggle('on',measuring);if(measuring){pause();toast('在影像上點兩個點，即可量測距離')}else toast('')};
+$('#mc').onclick=()=>{if(cur){cur.meas=[];cur.pend=null;show(fi)}};
+cv.onclick=e=>{
+  if(!measuring||!cur)return;
+  const r=cv.getBoundingClientRect(),x=(e.clientX-r.left)*cv.width/r.width,y=(e.clientY-r.top)*cv.height/r.height;
+  if(!cur.pend)cur.pend=[x,y];else{cur.meas.push([...cur.pend,x,y]);cur.pend=null}
+  show(fi);
+};
+$('#png').onclick=()=>{
+  if(!cur)return;
+  cv.toBlob(b=>{const a=document.createElement('a');a.href=URL.createObjectURL(b);a.download=`${cur.name.replace(/\.dcm$/i,'')}_${fi+1}.png`;a.click()});
+};
+addEventListener('keydown',e=>{
+  if(!cur||/INPUT|SELECT/.test(e.target.tagName)&&e.key!=='ArrowLeft'&&e.key!=='ArrowRight')return;
+  if(e.key===' '){e.preventDefault();playing?pause():play()}
+  if(e.key==='ArrowRight'){pause();show((fi+1)%cur.frames.length)}
+  if(e.key==='ArrowLeft'){pause();show((fi-1+cur.frames.length)%cur.frames.length)}
+});
+
+
+/* ===== 直接讀取資料夾（Chrome / Edge 電腦版），資料夾會被記住 ===== */
+const idb=(m,v)=>new Promise((res,rej)=>{
+  const r=indexedDB.open('dcmviewer',1);
+  r.onupgradeneeded=()=>r.result.createObjectStore('h');
+  r.onerror=()=>rej(r.error);
+  r.onsuccess=()=>{const s=r.result.transaction('h',m==='get'?'readonly':'readwrite').objectStore('h'),q=m==='get'?s.get('dir'):s.put(v,'dir');
+    q.onsuccess=()=>res(q.result);q.onerror=()=>rej(q.error)};
+});
+let dirH=null;
+async function* walk(h){
+  for await(const [n,e] of h.entries()){
+    if(e.kind==='file'&&/\.dcm$/i.test(n))yield e;
+    else if(e.kind==='directory')yield* walk(e);
+  }
+}
+async function loadDir(h){
+  if(await h.requestPermission({mode:'read'})!=='granted')return toast('需要允許讀取資料夾才能載入');
+  dirH=h;$('#fn').textContent=h.name;$('#rf').hidden=false;toast('讀取資料夾中…');
+  const fs=[];
+  try{for await(const fh of walk(h))fs.push(await fh.getFile())}
+  catch(err){return toast('讀取失敗：'+err.message)}
+  pause();clips.length=0;cur=null;cache.forEach(b=>b.close());cache.clear();$('#list').innerHTML='';
+  await addFiles(fs);
+  toast(fs.length?'':'這個資料夾（含子資料夾）內找不到 .dcm 檔案');
+}
+$('#fd').onclick=async()=>{
+  try{const h=await showDirectoryPicker({id:'dogultrasound',mode:'read'});await idb('put',h);loadDir(h)}
+  catch(err){if(err.name!=='AbortError')toast('無法開啟資料夾：'+err.message)}
+};
+$('#rf').onclick=()=>dirH&&loadDir(dirH);
+(async()=>{
+  if(!window.showDirectoryPicker){$('#fd').disabled=true;$('#fd').title='此瀏覽器不支援，請用 Chrome 或 Edge 電腦版';return}
+  try{
+    const h=await idb('get');if(!h)return;
+    dirH=h;$('#fn').textContent=h.name;$('#rf').hidden=false;
+    if(await h.queryPermission({mode:'read'})==='granted')loadDir(h);
+  }catch{}
+})();
+
+/* ===== Google Drive：登入後列出資料夾，點哪一段才下載哪一段（只放在記憶體，不存檔） ===== */
+const GD={CLIENT_ID:'798329367933-44kvn2509dd7rbrgbut95f1c05jng5g5.apps.googleusercontent.com',FOLDER:'1fvKulIJsUU1uuehfbtHwo2oYyBoP6SrZ'};   // 可直接填在這裡（手機就不必再輸入）；留空則第一次連線時詢問
+let gTc=null,gTok='',gExp=0,gFolder='',remotes=[];const gH={ok(){},err(){}};
+const ls={get:k=>{try{return localStorage.getItem(k)||''}catch{return''}},set:(k,v)=>{try{localStorage.setItem(k,v)}catch{}}};
+const folderId=f=>{const m=f.match(/folders\/([\w-]+)/)||f.match(/[?&]id=([\w-]+)/);return m?m[1]:f.trim()};
+
+function getTok(){
+  return new Promise((res,rej)=>{
+    if(gTok&&Date.now()<gExp)return res(gTok);
+    if(!gTc)return rej(new Error('尚未連接 Google Drive'));
+    gH.ok=r=>{if(r.error)return rej(new Error(r.error));gTok=r.access_token;gExp=Date.now()+(r.expires_in-60)*1000;res(gTok)};
+    gH.err=e=>rej(new Error('授權失敗，請按「連接 Google Drive」重試（'+(e.type||'')+'）'));
+    gTc.requestAccessToken({prompt:''});
+  });
+}
+async function gConnect(auto){
+  let cid=GD.CLIENT_ID||ls.get('gd_cid'),f=GD.FOLDER||ls.get('gd_folder');
+  if(!auto){
+    if(!cid)cid=(prompt('貼上 Google OAuth 用戶端 ID（結尾是 .apps.googleusercontent.com）')||'').trim();
+    if(!f)f=(prompt('貼上 Google Drive 資料夾的連結或 ID')||'').trim();
+  }
+  if(!cid||!f)return;
+  if(!(window.google&&google.accounts))return toast('Google 登入元件尚未載入，請確認網路後再試');
+  gFolder=folderId(f);ls.set('gd_cid',cid);ls.set('gd_folder',gFolder);
+  gTc=google.accounts.oauth2.initTokenClient({client_id:cid,scope:'https://www.googleapis.com/auth/drive.readonly',callback:r=>gH.ok(r),error_callback:e=>gH.err(e)});
+  try{await getTok()}catch(err){if(!auto)toast('連接失敗：'+err.message+'（目前網頁來源：'+location.origin+'）');return}
+  ls.set('gd_ok','1');await listDrive();
+}
+window.gdAuto=()=>{if(!gTc&&ls.get('gd_ok')&&(GD.CLIENT_ID||ls.get('gd_cid')))gConnect(true)};
+
+async function listDrive(){
+  toast('讀取雲端資料夾…');const out=[];let pt='';
+  try{
+    const t=await getTok();
+    do{
+      const q=encodeURIComponent(`'${gFolder}' in parents and trashed=false`),fl=encodeURIComponent('nextPageToken,files(id,name,size)');
+      const res=await fetch(`https://www.googleapis.com/drive/v3/files?q=${q}&fields=${fl}&pageSize=1000&supportsAllDrives=true&includeItemsFromAllDrives=true`+(pt?'&pageToken='+pt:''),{headers:{Authorization:'Bearer '+t}});
+      if(!res.ok)throw new Error('HTTP '+res.status+'（請確認資料夾連結與授權）');
+      const j=await res.json();out.push(...j.files);pt=j.nextPageToken||'';
+    }while(pt);
+  }catch(err){return toast('讀取失敗：'+err.message)}
+  remotes=out.filter(f=>/\.dcm$/i.test(f.name)).sort((a,b)=>a.name.localeCompare(b.name,undefined,{numeric:true})).map(f=>({...f,size:+f.size||0,uid:++uid,clip:null}));
+  pause();clips.length=0;cur=null;cache.forEach(b=>b.close());cache.clear();
+  renderRemote();$('#gd').textContent='重新整理雲端資料夾';
+  toast(remotes.length?'':'這個資料夾內找不到 .dcm 檔案（只讀取該層，不含子資料夾）');
+}
+function renderRemote(){
+  const L=$('#list');L.innerHTML='';
+  for(const r of remotes){
+    const d=document.createElement('div');d.className='clip';d.dataset.id=r.uid;d.tabIndex=0;
+    d.innerHTML='<canvas width="144" height="108"></canvas><div><b></b><small></small></div>';
+    d.querySelector('b').textContent=r.name;d.querySelector('small').textContent=(r.size/1048576).toFixed(1)+' MB · 點選後載入';
+    d.onclick=()=>loadRemote(r,d);d.onkeydown=e=>{if(e.key==='Enter')loadRemote(r,d)};
+    L.append(d);
+  }
+}
+const media=async id=>{
+  const t=await getTok(),res=await fetch(`https://www.googleapis.com/drive/v3/files/${id}?alt=media&supportsAllDrives=true`,{headers:{Authorization:'Bearer '+t}});
+  if(!res.ok)throw new Error('HTTP '+res.status);return res;
+};
+async function loadRemote(r,el){
+  if(!r.clip){
+    toast(`下載 ${r.name}（${(r.size/1048576).toFixed(1)} MB）…`);
+    try{
+      const c=parse(await (await media(r.id)).arrayBuffer());
+      c.id=r.uid;c.name=r.name;c.size=r.size;c.rid=r.id;r.clip=c;clips.push(c);
+      thumb(c,el.querySelector('canvas'));
+    }catch(err){return toast(r.name+'：'+err.message)}
+    toast('');
+  }
+  select(r.clip);
+}
+$('#gd').onclick=()=>gTc?listDrive():gConnect(false);
+$('#dl').onclick=async()=>{
+  if(!cur||!cur.rid)return;
+  try{
+    toast('準備下載…');const b=await (await media(cur.rid)).blob();
+    const a=document.createElement('a');a.href=URL.createObjectURL(b);a.download=cur.name;a.click();toast('');
+  }catch(err){toast('下載失敗：'+err.message)}
+};
+if(window.google&&google.accounts)gdAuto();
+</script>
+</body>
+</html>
