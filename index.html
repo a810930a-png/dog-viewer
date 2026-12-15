@@ -250,7 +250,7 @@ $('#rf').onclick=()=>dirH&&loadDir(dirH);
 })();
 
 /* ===== Google Drive：登入後列出資料夾，點哪一段才下載哪一段（只放在記憶體，不存檔） ===== */
-const GD={CLIENT_ID:'798329367933-44kvn2509dd7rbrgbut95f1c05jng5g5.apps.googleusercontent.com',FOLDER:'1fvKulIJsUU1uuehfbtHwo2oYyBoP6SrZ'};   // 可直接填在這裡（手機就不必再輸入）；留空則第一次連線時詢問
+const GD={CLIENT_ID:'798329367933-44kvn2509dd7rbrgbut95f1c05jng5g5.apps.googleusercontent.com',FOLDER:'1MVnMfMmyEcbL6Mbr7DUzjOOEnCc8-C4K'};   // 可直接填在這裡（手機就不必再輸入）；留空則第一次連線時詢問
 let gTc=null,gTok='',gExp=0,gFolder='',remotes=[];const gH={ok(){},err(){}};
 const ls={get:k=>{try{return localStorage.getItem(k)||''}catch{return''}},set:(k,v)=>{try{localStorage.setItem(k,v)}catch{}}};
 const folderId=f=>{const m=f.match(/folders\/([\w-]+)/)||f.match(/[?&]id=([\w-]+)/);return m?m[1]:f.trim()};
